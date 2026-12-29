@@ -1,141 +1,105 @@
-# news_api_wrapper
+# NewsAPI Wrapper for Go
 
- Import:
+Build [NewsAPI v2](https://newsapi.org/docs) queries, search articles, browse headlines and list publishers. The library and its tests use the Go standard library. Requires Go 1.21.6 or later.
 
-    import "github.com/aekam27/newsAPIWrapper"
+```sh
+go get github.com/aekam27/newsAPIWrapper@v1.1.0
+```
 
- Types:
+## Try it offline
 
- The package defines the following types:
+From the root of a checkout or the extracted [source archive](https://github.com/aekam27/newsAPIWrapper/releases/tag/v1.1.0), run the example without an account.
 
-        Articles represents a news article.
-        type Articles struct {
-            Source      interface{} `json:"source,omitempty"`    The identifier id and a display name name for the source this article came from..
-            Author      string      `json:"author,omitempty"`    The author of the article.
-            Title       string      `json:"title,omitempty"`     The title of the article.
-            Description string      `json:"description,omitempty"`  The description or summary of the article.
-            Url         string      `json:"url,omitempty"`       The URL to the full article.
-            UrlToImage  string      `json:"urlToImage,omitempty"`  The URL to the main image associated with the article.
-            PublishedAt string      `json:"publishedAt,omitempty"`  The publication date and time of the article.
-            Content     string      `json:"content,omitempty"`    The unformatted content of the article, where available. This is truncated to 200 chars.
-        }
+```sh
+go run ./examples/roundtrip
+```
 
-        Sources represents a news source.
-        type Sources struct {
-            Id          string `json:"id,omitempty"`           The identifier of the news source. You can use this with our other endpoints.
-            Name        string `json:"name,omitempty"`         The name of the news source.
-            Description string `json:"description,omitempty"`  A brief description of the news source.
-            Url         string `json:"url,omitempty"`          The URL to the news source's website.
-            Category    string `json:"category,omitempty"`     The category of the news source.
-            Language    string `json:"language,omitempty"`     The language used by the news source.
-            Country     string `json:"country,omitempty"`      The country in which the news source is based in (and primarily writes about).
-        }
+The example prints the encoded query, then checks the values a Go receiver reads. The offset starts with `%2B` in the encoded query. A bare plus there would decode as a space.
 
-        NewsResp represents a response containing news articles.
-        type NewsResp struct {
-            Status       string     `json:"status,omitempty"`        The status of the response. Options: ok, error. In the case of error a code and message property will be populated
-            TotalResults int        `json:"totalResults,omitempty"`  The total number of results available for your request. Only a limited number are shown at a time though, so use the page parameter in your requests to page through them.
-            Articles     []Articles `json:"articles,omitempty"`      A slice of news articles.
-            Code         string     `json:"code,omitempty"`          Error code.
-            Message      string     `json:"message,omitempty"`       Error message.
-        }
+```text
+q = "C++ & Go"
+from = "2026-12-29T09:30:00+05:30"
+page = "2"
+```
 
-        SourcesResp represents a response containing news sources.
-        type SourcesResp struct {
-            Status  string    `json:"status,omitempty"`    The status of the response. Options: ok, error. In the case of error a code and message property will be populated
-            Sources []Sources `json:"sources,omitempty"`   A slice of news sources.
-            Code    string    `json:"code,omitempty"`      Error code.
-            Message string    `json:"message,omitempty"`   Error message.
-        }
+## Fetch headlines
 
+For live requests, set `NEWSAPI_KEY` to your [NewsAPI key](https://newsapi.org/docs/authentication) in the environment of your Go process. Your NewsAPI plan determines the available data and request limits.
 
- Functions:
+```go
+package main
 
- The package provides the following functions:
+import (
+    "context"
+    "errors"
+    "fmt"
+    "log"
+    "os"
+    "time"
 
-    InitializeNewsAPI initializes a new instance of the News API with the provided API key.
+    news "github.com/aekam27/newsAPIWrapper"
+)
 
-    It returns a NewsAPIDAO interface and an error. The NewsAPIDAO
-    interface can be used to interact with the News API.
-
-    Parameters:
-    - apikey: A string representing the API key to authenticate with the News API.
-
-    Returns:
-    - NewsAPIDAO: An interface providing access to News API functionality.
-    - error: An error, if any, encountered during initialization. Returns an error
-                if the provided API key is empty or contains only whitespace.
-
-
-    ConstructQueryURL constructs a query URL for a specified query type using the provided parameters.
-
-    It takes a queryType string and a map of queryParams, and returns a constructed URL string
-    based on the specified query type and parameters. The constructed URL is specific to the
-    query type and may include additional parameters as needed.
-
-    Parameters:
-    - queryType: A string representing the type of the query (options: "everything", "top-headlines", "sources").
-    - queryParams: A map[string]interface{} containing additional parameters for the query.
-
-    Returns:
-    - string: The constructed URL for the specified query type and parameters.
-    - error: An error, if any, encountered during the construction process. Returns an error
-                if the provided query type is not allowed or if there is an issue constructing the URL.
-
-    Example:
-    url, err := ConstructQueryURL("everything", map[string]interface{}{"q": "apple", "category": "business"})
+func main() {
+    client, err := news.NewClient(os.Getenv("NEWSAPI_KEY"), nil)
     if err != nil {
-        fmt.Println("Error constructing URL:", err)
-        return
+        log.Fatal(err)
     }
-    fmt.Println("Constructed URL:", url)
+    endpoint, err := news.ConstructQueryURL("top-headlines", map[string]any{
+        "country": "us", "category": "science", "pageSize": 5,
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancel()
+    page, err := client.GetNewsContext(ctx, endpoint)
+    if err != nil {
+        var apiErr *news.APIError
+        if errors.As(err, &apiErr) {
+            log.Fatalf("NewsAPI returned HTTP %d (%s)", apiErr.StatusCode, apiErr.Code)
+        }
+        log.Fatal(err)
+    }
+    for _, article := range page.Articles {
+        fmt.Println(article.Title, article.Url)
+    }
+}
+```
 
+## Choose an endpoint
 
-Methods:
+Pass the original, unescaped strings to `ConstructQueryURL`. The builder encodes the query once. It ignores keys outside the selected endpoint, including `apiKey`. Check the returned error before fetching.
 
-The package provides the following methods:
+| Query type | Starting filters | Other filters | Client method |
+| --- | --- | --- | --- |
+| [everything](https://newsapi.org/docs/endpoints/everything) | At least one of `q`, `sources` or `domains` | `excludeDomains`, `searchIn`, `from`, `to`, `language`, `sortBy`, `page`, `pageSize` | `GetNewsContext` |
+| [top-headlines](https://newsapi.org/docs/endpoints/top-headlines) | At least one of `q`, `country`, `category` or `sources` | `page`, `pageSize` | `GetNewsContext` |
+| [sources](https://newsapi.org/docs/endpoints/sources) | None required. Pass `nil` for all publishers. | `country`, `category`, `language` | `GetSourcesContext` |
 
-    GetNews fetches news articles from the News API based on the provided API URL.
+- `q` accepts up to 500 Unicode code points after trimming. For example, pass `"C++ & Go"` directly.
+- `searchIn`, `sources`, `domains` and `excludeDomains` take a comma-separated string or `[]string`. Use up to 20 sources for `everything`. For headlines, choose either `sources` or a country/category filter.
+- `country`, `category` and `language` accept one string or a single-element `[]string`. For example, try `news.ConstructQueryURL("sources", map[string]any{"language": "en"})`.
+- `from` and `to` accept `YYYY-MM-DD`, `YYYY-MM-DDThh:mm:ss` or RFC 3339 timestamps. For range comparisons the builder treats dates as midnight and missing offsets as UTC. It preserves the supplied offset in the query.
+- `sortBy` accepts `publishedAt`, `relevancy` or `popularity`. Pagination accepts `int` and `int64`. As in v1, a page below 1 becomes 1 and an explicit page size outside 1–100 becomes 100. Omitted pagination uses the service defaults.
 
-    It takes an API URL as a parameter and returns a NewsResp (News Response) and an error.
-    The NewsResp contains information about the fetched news articles, and the error
-    indicates if there was any issue during the retrieval or processing of the data.
+## Upgrading from v1
 
-    Parameters:
-    - apiURL: A string representing the API URL for fetching news articles.
+The original `InitializeNewsAPI(key)`, `NewsAPIDAO`, `GetNews`, `GetSources` and response types remain available. `NewClient(key, nil)` adds context-aware requests. Pass a trusted `http.RoundTripper` in place of `nil` to supply a transport for tests. It receives the key in the `X-Api-Key` header.
 
-    Returns:
-    - NewsResp: A struct representing the response containing news articles.
-    - error: An error, if any, encountered during the API request or response handling.
+- Compare decoded parameters in tests. Query order and escaping have changed. Source discovery no longer requires or sends a search term.
+- Check builder errors for invalid dates, reversed ranges, conflicting headline filters, unsupported filter values or wrong types. Some of these inputs used to be silently dropped or replaced.
+- Use URLs returned by the builder. The client accepts only the matching HTTPS endpoints on `newsapi.org`, rejects embedded credentials and stops at redirects. Requests time out after 15 seconds or an earlier context deadline. Responses are limited to 8 MiB.
+- [Service errors](https://newsapi.org/docs/errors) and non-2xx responses expose `*news.APIError`. Transport, cancellation and decoding failures return Go errors. The client does not automatically retry requests.
 
-    GetSources fetches news sources from the News API based on the provided API URL.
+## Development
 
-    It takes an API URL as a parameter and returns a SourcesResp (Sources Response) and an error.
-    The SourcesResp contains information about the fetched news sources, and the error indicates
-    if there was any issue during the retrieval or processing of the data.
+```sh
+go vet ./...
+go build ./...
+go test -race -shuffle=on -cover ./...
+go test -fuzz='^FuzzQueryRoundTrip$' -fuzztime=10s .
+go run ./examples/roundtrip
+```
 
-    Parameters:
-    - apiURL: A string representing the API URL for fetching news sources.
-
-    Returns:
-    - SourcesResp: A struct representing the response containing news sources.
-    - error: An error, if any, encountered during the API request or response handling.
-
-Constants:
-
-The package defines the following constants:
-
-    - SortBy: "publishedAt", "popularity", "relevancy".
-    - Languages: "ar", "de", "en", "es", "fr", "he", "it", "nl", "no", "pt", "ru", "sv", "ud", "zh".
-    - Countries: "ae", "ar", "at", "au", "be", "bg", "br", "ca", "ch", "cn", "co", "cu", "cz", "de", "eg", "fr", "gb", "gr", "hk", "hu", "id", "ie", "il", "in", "it", "jp", "kr", "lt", "lv", "ma", "mx", "my", "ng", "nl", "no", "nz", "ph", "pl", "pt", "ro", "rs", "ru", "sa", "se", "sg", "si", "sk", "th", "tr", "tw", "ua", "us", "ve", "za"
-    - Categories: "business", "entertainment", "general", "health", "science", "sports", "technology"
-    - SearchIn: "title", "description", "content"
-    - QueryTypes: "everything", "top-headlines", "sources"
-
-
-Examples:
-            newsAPI, err := news_api.InitializeNewsAPI("xxxxxxxxxxxxxxxxxxxxxxxx")
-            qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "from": "2023-01-02T00:00:00Z",
-				"to": "2023-01-15T15:04:05Z", "sortBy": "publishedAt",
-				"pageSize": int64(10), "page": 1, "searchIn": []string{"title", "contenting"}})
-			resp, err = newsAPI.GetSources(qurl)
+The tests use an in-memory transport. They never contact NewsAPI. The example exits unsuccessfully if the decoded query changes.

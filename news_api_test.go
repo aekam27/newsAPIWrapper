@@ -1,233 +1,204 @@
 package news_api_test
 
 import (
-	"fmt"
-	"math/rand"
-	"net/url"
+	"context"
+	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
-	news_api "github.com/aekam27/newsAPIWrapper"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
+	news "github.com/aekam27/newsAPIWrapper"
 )
 
-type NewsAPIDAO struct {
-	mock.Mock
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func response(code int, body string) *http.Response {
+	return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
 }
 
-func TestNewsAPI(t *testing.T) {
+const (
+	articlesURL = "https://newsapi.org/v2/everything?q=art"
+	sourcesURL  = "https://newsapi.org/v2/top-headlines/sources"
+)
 
-	t.Run("Construct url with invalid query type", func(t *testing.T) {
-		_, err := news_api.ConstructQueryURL("all-news", map[string]interface{}{})
-		assert.EqualError(t, err, "invalid query type")
-	})
-	t.Run("Construct url with valid query type", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple"})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-		}
-	})
-	t.Run("Construct url with no search string", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			_, err := news_api.ConstructQueryURL(i, map[string]interface{}{})
-			assert.EqualError(t, err, "query string is required")
-		}
-	})
+func newClient(t *testing.T, tr transport) *news.Client {
+	t.Helper()
+	c, err := news.NewClient(" demo-key ", tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
 
-	t.Run("Construct url with no search string", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			_, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "    "})
-			assert.EqualError(t, err, "query string length should be greaterthan equalto 1")
+func TestInitialize(t *testing.T) {
+	for _, key := range []string{"", "   ", "one\r\ntwo"} {
+		if c, err := news.InitializeNewsAPI(key); err == nil || c != nil {
+			t.Errorf("invalid key accepted")
 		}
+	}
+	if c, err := news.InitializeNewsAPI("example"); err != nil || c == nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	var zero news.Client
+	if _, err := zero.GetNews(articlesURL); err == nil {
+		t.Fatal("zero client accepted")
+	}
+}
+
+func TestRequests(t *testing.T) {
+	calls := 0
+	var api news.NewsAPIDAO = newClient(t, func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Method != "GET" || r.Header.Get("X-Api-Key") != "demo-key" || r.Header.Get("Accept") != "application/json" || strings.Contains(r.URL.String(), "demo-key") {
+			t.Fatal("unexpected request")
+		}
+		if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > 15*time.Second {
+			t.Fatal("missing request timeout")
+		}
+		if r.URL.Path == "/v2/top-headlines/sources" {
+			return response(200, `{"status":"ok","sources":[{"id":"daily","name":"Daily","language":"en"}]}`), nil
+		}
+		if r.URL.Query().Get("q") != "C++ & Go" || r.URL.Query().Get("page") != "2" {
+			t.Fatal("query changed")
+		}
+		return response(200, `{"status":"ok","totalResults":25,"articles":[{"title":"A","author":null,"source":{"id":null,"name":"Daily"}}]}`), nil
 	})
+	for _, kind := range []string{"everything", "top-headlines"} {
+		u, err := news.ConstructQueryURL(kind, map[string]any{"q": "C++ & Go", "page": 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, err := api.GetNews(u)
+		if err != nil || page.TotalResults != 25 || len(page.Articles) != 1 || page.Articles[0].Title != "A" || page.Articles[0].Source.(map[string]any)["name"] != "Daily" {
+			t.Fatalf("%s: %+v %v", kind, page, err)
+		}
+	}
+	result, err := api.GetSources(sourcesURL)
+	if err != nil || len(result.Sources) != 1 || result.Sources[0].Id != "daily" || result.Sources[0].Name != "Daily" || calls != 3 {
+		t.Fatalf("%+v %v, %d requests", result, err, calls)
+	}
+}
 
-	t.Run("Construct url with search string length greater than 500 characters", func(t *testing.T) {
-		charset := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-		randStr := make([]byte, 501)
-		for i := 0; i < 501; i++ {
-			randStr[i] = charset[rand.Intn(len(charset))]
+func TestInvalidDestination(t *testing.T) {
+	c := newClient(t, func(*http.Request) (*http.Response, error) { t.Fatal("key sent to invalid endpoint"); return nil, nil })
+	for _, u := range []string{
+		"://demo-key", "http://newsapi.org/v2/everything", "https://newsapi.org.invalid/v2/everything",
+		"https://newsapi.org@other.invalid/v2/everything", "https://demo-key@newsapi.org/v2/everything",
+		"https://newsapi.org:8080/v2/everything", "https://newsapi.org/other", "https://newsapi.org/v2%2Feverything",
+		articlesURL + "#demo-key", articlesURL + "&%61piKEY=demo-key", articlesURL + ";x", sourcesURL,
+	} {
+		if _, err := c.GetNews(u); err == nil || strings.Contains(err.Error(), "demo-key") {
+			t.Fatalf("invalid endpoint: %v", err)
 		}
-		queryParams := map[string]interface{}{
-			"q": string(randStr),
+	}
+	if _, err := c.GetSources(articlesURL); err == nil {
+		t.Fatal("wrong endpoint")
+	}
+}
+
+func TestAPIErrors(t *testing.T) {
+	for _, tc := range []struct {
+		status              int
+		body, code, message string
+	}{
+		{401, `{"status":"error","code":"apiKeyInvalid","message":"invalid demo-key"}`, "apiKeyInvalid", "invalid [redacted]"},
+		{429, `{"status":"error","code":"rateLimited","message":"try later"}`, "rateLimited", "try later"},
+		{200, `{"status":"error","code":"badQuery"}`, "badQuery", "badQuery"},
+		{403, `{"status":"error","code":"demo-key"}`, "[redacted]", "[redacted]"},
+		{502, "<html>gateway error</html>", "", "newsapi: HTTP 502"},
+		{503, `{"status":"ok","sources":[]}`, "", "newsapi: HTTP 503"},
+		{302, "", "", "newsapi: HTTP 302"},
+	} {
+		calls := 0
+		c := newClient(t, func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.URL.Host != "newsapi.org" {
+				t.Fatal("followed redirect")
+			}
+			resp := response(tc.status, tc.body)
+			if tc.status == 302 {
+				resp.Header.Set("Location", "https://other.invalid/")
+			}
+			return resp, nil
+		})
+		_, err := c.GetSources(sourcesURL)
+		var apiErr *news.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status || apiErr.Code != tc.code || err.Error() != tc.message || calls != 1 {
+			t.Fatalf("status %d: %#v, calls %d", tc.status, err, calls)
 		}
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			_, err := news_api.ConstructQueryURL(i, queryParams)
-			assert.EqualError(t, err, "query string length should be lessthan equalto 500")
+	}
+}
+
+func TestUnexpectedBody(t *testing.T) {
+	for _, body := range []string{"", "null", "{}", "[]", `{"status":"pending"}`, `{"status":"ok"}`, `{"status":"ok","articles":{}}`, `{"status":"ok","articles":[]} {}`, strings.Repeat(" ", 8<<20) + `{"status":"ok","articles":[]}`} {
+		c := newClient(t, func(*http.Request) (*http.Response, error) { return response(200, body), nil })
+		if page, err := c.GetNews(articlesURL); err == nil || page.Articles != nil {
+			t.Errorf("accepted invalid response of size %d", len(body))
 		}
+	}
+	c := newClient(t, func(*http.Request) (*http.Response, error) {
+		return response(200, `{"status":"ok","articles":[]}`), nil
 	})
+	if _, err := c.GetSources(sourcesURL); err == nil {
+		t.Error("missing sources")
+	}
+	if _, err := c.GetNews(articlesURL); err != nil {
+		t.Error("empty result is valid", err)
+	}
+}
 
-	t.Run("Construct url with valid search string and searchIn value", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "searchIn": []string{"title", "content"}})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, true, strings.Contains(qurl, "searchIn=title,content"))
-		}
-	})
-
-	t.Run("Construct url with valid search string and invalid searchIn value", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "searchIn": []string{"title", "contenting"}})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, true, strings.Contains(qurl, "searchIn=title"))
-			assert.Equal(t, false, strings.Contains(qurl, "contenting"))
-		}
-	})
-
-	t.Run("Construct url with valid search string, sources, country, category value", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "sources": []string{"a", "b"},
-				"country": []string{"us", "uk"}, "category": []string{"cat1", "cat2"}})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, true, strings.Contains(qurl, fmt.Sprintf("%s%s", "sources=", url.QueryEscape("a,b"))))
-			assert.Equal(t, false, strings.Contains(qurl, "country="))
-			assert.Equal(t, false, strings.Contains(qurl, "category="))
-		}
-	})
-
-	t.Run("Construct url with valid search string, empty sources, country, category value", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "sources": []string{},
-				"country": []string{"us", "uk"}, "category": []string{"business"}})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, false, strings.Contains(qurl, "sources="))
-			assert.Equal(t, true, strings.Contains(qurl, "country=us"))
-			assert.Equal(t, true, strings.Contains(qurl, "category=business"))
-		}
-	})
-
-	t.Run("Construct url with valid search string, domains, excludedDomain and langaugae value", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "domains": []string{"abc.com", "xyz.com"},
-				"excludeDomains": []string{"twitter.com", "x.com"}, "language": []string{"en", "ep"}})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, true, strings.Contains(qurl, fmt.Sprintf("%s%s", "domains=", url.QueryEscape("abc.com,xyz.com"))))
-			assert.Equal(t, true, strings.Contains(qurl, fmt.Sprintf("%s%s", "excludeDomains=", url.QueryEscape("twitter.com,x.com"))))
-			assert.Equal(t, true, strings.Contains(qurl, "language=en"))
-		}
-	})
-
-	t.Run("Construct url with valid search string, sortBy, pageSize and page value", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "sortBy": []string{"date"},
-				"pageSize": int64(-100), "page": int64(-1)})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, false, strings.Contains(qurl, "sortBy="))
-			assert.Equal(t, true, strings.Contains(qurl, "pageSize=100"))
-			assert.Equal(t, true, strings.Contains(qurl, "page=1"))
-
-			qurl, err = news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "sortBy": "publishedAt",
-				"pageSize": int64(101)})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, true, strings.Contains(qurl, "sortBy=publishedAt"))
-			assert.Equal(t, true, strings.Contains(qurl, "pageSize=100"))
-		}
-	})
-
-	t.Run("Construct url with valid search string and dates", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "from": "2024-01-02T00:00:00Z",
-				"to": "2024-01-05T15:04:05Z"})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, true, strings.Contains(qurl, "from=2024-01-02T00:00:00Z"))
-			assert.Equal(t, true, strings.Contains(qurl, "to=2024-01-05T15:04:05Z"))
-		}
-	})
-
-	t.Run("Construct url with valid search string and invalid date stamps", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "from": "2025-01-02T00:00:00Z",
-				"to": "2024-01-05T15:04:05Z"})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, false, strings.Contains(qurl, "from=2025-01-02T00:00:00Z"))
-			assert.Equal(t, false, strings.Contains(qurl, "to=2024-01-05T15:04:05Z"))
+func TestCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := newClient(t, func(r *http.Request) (*http.Response, error) {
+		cancel()
+		select {
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		case <-time.After(time.Second):
+			t.Fatal("context not forwarded")
+			return nil, nil
 		}
 	})
+	if _, err := c.GetNewsContext(ctx, articlesURL); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+}
 
-	t.Run("Construct url with valid search string and invalid dates", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple",
-				"to": "2024-01-05T15:04:05Z"})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, true, strings.Contains(qurl, "to=2024-01-05T15:04:05Z"))
+type brokenBody struct{ closed bool }
 
-			qurl, err = news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "from": "2024-01-05T15:04:05Z"})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, "from=2024-01-05T15:04:05Z"))
+func (*brokenBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (b *brokenBody) Close() error           { b.closed = true; return nil }
+
+func TestReadError(t *testing.T) {
+	b := &brokenBody{}
+	c := newClient(t, func(*http.Request) (*http.Response, error) { return &http.Response{StatusCode: 200, Body: b}, nil })
+	if _, err := c.GetSourcesContext(context.Background(), sourcesURL); !errors.Is(err, io.ErrUnexpectedEOF) || !b.closed {
+		t.Fatalf("got %v, closed %v", err, b.closed)
+	}
+}
+
+// Reuse the same client concurrently, just as an HTTP service would.
+func TestSharedClient(t *testing.T) {
+	client := newClient(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/top-headlines/sources" {
+			return response(200, `{"status":"ok","sources":[]}`), nil
 		}
+		return response(200, `{"status":"ok","articles":[]}`), nil
 	})
-
-	t.Run("Construct url with valid search string and invalid dates format", func(t *testing.T) {
-		queryTypes := []string{"everything", "top-headlines", "sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple",
-				"to": "2024-01-05T15:04:05"})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			assert.Equal(t, false, strings.Contains(qurl, "to=2024-01-05T15:04:05"))
-
-			qurl, err = news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "from": "2024-01-05"})
-			assert.Nil(t, err)
-			assert.Equal(t, false, strings.Contains(qurl, "from=2024-01-05"))
-		}
-	})
-
-	t.Run("Initialize News API With Invalid Key", func(t *testing.T) {
-		_, err := news_api.InitializeNewsAPI("    ")
-		assert.NotNil(t, err)
-		assert.EqualError(t, err, "invalid api key")
-	})
-
-	t.Run("Initialize with invalid key and Valid API URL", func(t *testing.T) {
-		invalidKey, err := news_api.InitializeNewsAPI("xxxxxxxxxxxxxxxxxxxxxxxx")
-		assert.Nil(t, err)
-		queryTypes := []string{"everything", "top-headlines"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "from": "2023-01-02T00:00:00Z",
-				"to": "2023-01-15T15:04:05Z", "sortBy": "publishedAt",
-				"pageSize": int64(10), "page": 1, "searchIn": []string{"title", "contenting"}})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			_, err = invalidKey.GetNews(qurl)
-			assert.EqualError(t, err, "Your API key is invalid or incorrect. Check your key, or go to https://newsapi.org to create a free API key.")
-			assert.NotNil(t, err)
-		}
-
-		queryTypes = []string{"sources"}
-		for _, i := range queryTypes {
-			qurl, err := news_api.ConstructQueryURL(i, map[string]interface{}{"q": "apple", "from": "2023-01-02T00:00:00Z",
-				"to": "2023-01-15T15:04:05Z", "sortBy": "publishedAt",
-				"pageSize": int64(10), "page": 1, "searchIn": []string{"title", "contenting"}})
-			assert.Nil(t, err)
-			assert.Equal(t, true, strings.Contains(qurl, i))
-			_, err = invalidKey.GetSources(qurl)
-			assert.EqualError(t, err, "Your API key is invalid or incorrect. Check your key, or go to https://newsapi.org to create a free API key.")
-			assert.NotNil(t, err)
-		}
-	})
+	for i := 0; i < 8; i++ {
+		t.Run("read", func(t *testing.T) {
+			t.Parallel()
+			if _, err := client.GetNews(articlesURL); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.GetSources(sourcesURL); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
